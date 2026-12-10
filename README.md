@@ -133,3 +133,9 @@ python -m eval.benchmark
 
 ## 📝 License
 This project is open-source and available under the MIT License.
+
+### Offline verification
+
+`python -m pytest -q` exercises the gateway and heuristic router without Redis, live providers, or model downloads. The named-model streaming test sends requests only to the in-process mock server. Opt in to the transformer/tokenizer integration cases with `RUN_ROUTER_ML_TESTS=1 python -m pytest -q tests/test_router.py` after installing the router dependencies and making the configured checkpoint available.
+
+A request naming a model uses that specific model and does not use the automatic cache or tier fallback. Leave `model` set to `auto` when you want dynamic routing and tier fallback.

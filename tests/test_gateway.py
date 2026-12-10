@@ -5,16 +5,27 @@ Tests for the FastAPI gateway endpoints: health check, model listing,
 chat completions (routing logic), and statistics.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 
-from gateway.main import app
+from gateway import main
+from gateway.config import ModelTier
+from gateway.proxy import ProxyResult
 
 
 @pytest.fixture
-def client():
-    """Create a test client for the FastAPI app."""
-    with TestClient(app) as c:
+def client(monkeypatch):
+    """Exercise the real API without Redis, model artifacts, or upstream traffic."""
+    monkeypatch.setattr(main.settings, "cache_enabled", False)
+    monkeypatch.setattr(main.settings, "router_model_path", "missing-offline-model.onnx")
+    result = ProxyResult("llama3-8b", ModelTier.CHEAP, "success", 1)
+    fallback = AsyncMock(return_value=({"choices": []}, result))
+    explicit = AsyncMock(return_value=({"choices": []}, result))
+    monkeypatch.setattr(main, "proxy_with_fallback", fallback)
+    monkeypatch.setattr(main, "proxy_chat_completion", explicit, raising=False)
+    with TestClient(main.app) as c:
         yield c
 
 
@@ -101,6 +112,56 @@ class TestChatCompletions:
             "temperature": 0.5,
         }
         resp = client.post("/v1/chat/completions", json=payload)
-        # Will return 502 if no upstream is available, which is expected
-        # in test environment. The point is it shouldn't be 422 or 400.
-        assert resp.status_code != 422
+        assert resp.status_code == 200
+        main.proxy_with_fallback.assert_awaited_once()
+
+
+
+def test_explicit_model_bypasses_auto_cache_and_tier_routing(client, monkeypatch):
+    class UnexpectedCacheUse:
+        is_available = True
+
+        def __getattr__(self, name):
+            raise AssertionError(f"Named-model request touched auto cache: {name}")
+
+    monkeypatch.setattr(main, "cache", UnexpectedCacheUse())
+    body = {"model": "llama3-70b-nvidia", "messages": [{"role": "user", "content": "Hello"}]}
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    assert main.proxy_chat_completion.await_args.kwargs["model_key"] == body["model"]
+    main.proxy_with_fallback.assert_not_awaited()
+
+
+def test_existing_ui_assets_load_outside_checkout(client, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert client.get("/").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/style.css").status_code == 200
+
+
+def test_named_model_streams_against_the_in_process_mock(monkeypatch):
+    import httpx
+
+    from gateway import mock_server, proxy
+
+    monkeypatch.setattr(main.settings, "cache_enabled", False)
+    monkeypatch.setattr(main.settings, "router_model_path", "missing-offline-model.onnx")
+    async_client = httpx.AsyncClient
+    transport = httpx.ASGITransport(app=mock_server.app)
+
+    def offline_client(**kwargs):
+        return async_client(transport=transport, **kwargs)
+
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", offline_client)
+    with TestClient(main.app) as client:
+        body = {
+            "model": "llama3-70b-nvidia",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        }
+        with client.stream("POST", "/v1/chat/completions", json=body) as response:
+            assert response.status_code == 200
+            assert response.headers["x-routellm-model"] == body["model"]
+            chunks = list(response.iter_lines())
+        assert "data: [DONE]" in chunks
+        assert any("meta/llama3-70b-instruct" in line for line in chunks)

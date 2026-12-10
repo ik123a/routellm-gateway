@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -23,7 +24,7 @@ from pydantic import BaseModel, Field
 from gateway.cache import SemanticCache
 from gateway.config import MODEL_REGISTRY, ModelTier, settings
 from gateway.middleware import RequestIDMiddleware, StructuredLoggingMiddleware
-from gateway.proxy import proxy_with_fallback
+from gateway.proxy import proxy_chat_completion, proxy_with_fallback
 from gateway.router_client import RouterClient
 
 # ---------------------------------------------------------------------------
@@ -98,13 +99,13 @@ app.add_middleware(StructuredLoggingMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 # Mount static frontend
-import os
-app.mount("/static", StaticFiles(directory="frontend"), name="static")
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
 @app.get("/")
 async def serve_ui():
     """Serve the frontend chat interface."""
-    return FileResponse("frontend/index.html")
+    return FileResponse(FRONTEND_DIR / "index.html")
 
 # ---------------------------------------------------------------------------
 # Request / Response schemas (OpenAI-compatible)
@@ -120,7 +121,7 @@ class ChatCompletionRequest(BaseModel):
         default="auto",
         description="Model name or 'auto' for dynamic routing",
     )
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(min_length=1)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
     stream: bool = Field(default=False)
@@ -206,7 +207,8 @@ async def chat_completions(request: ChatCompletionRequest):
     )
 
     # ---- Check cache (non-streaming only) ----
-    if not request.stream and cache and cache.is_available:
+    use_auto_cache = request.model == 'auto' and not request.stream and cache and cache.is_available
+    if use_auto_cache:
         cached = cache.get(user_prompt)
         if cached:
             logger.info("Serving response from cache.")
@@ -241,13 +243,16 @@ async def chat_completions(request: ChatCompletionRequest):
 
     # ---- Proxy to upstream ----
     try:
-        response, result = await proxy_with_fallback(
-            initial_tier=tier,
-            messages=messages,
-            stream=request.stream,
-            temperature=request.temperature,
-            max_tokens=request.max_tokens,
-        )
+        proxy_args = {
+            "messages": messages,
+            "stream": request.stream,
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+        }
+        if request.model == "auto":
+            response, result = await proxy_with_fallback(initial_tier=tier, **proxy_args)
+        else:
+            response, result = await proxy_chat_completion(model_key=request.model, **proxy_args)
     except Exception as e:
         logger.error(f"All upstream providers failed: {e}")
         raise HTTPException(status_code=502, detail=f"Upstream error: {e}")
@@ -298,7 +303,7 @@ async def chat_completions(request: ChatCompletionRequest):
         response["_routellm"] = routing_meta
 
         # Cache the response
-        if cache and cache.is_available:
+        if use_auto_cache:
             cache.store(user_prompt, response)
 
     logger.info(

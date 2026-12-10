@@ -4,8 +4,9 @@ Router Model Unit Tests
 Tests for the heuristic router, dataset loader, and model architecture.
 """
 
+import os
+
 import pytest
-import torch
 
 from gateway.config import ModelTier
 from gateway.router_client import (
@@ -13,8 +14,7 @@ from gateway.router_client import (
     _heuristic_complexity_score,
     _heuristic_route,
 )
-from router.dataset import SYNTHETIC_EXAMPLES, RouterDataset, load_synthetic_dataset
-from router.model import RouterModel
+
 
 
 # ---------------------------------------------------------------------------
@@ -74,28 +74,34 @@ class TestRouterClient:
 # Dataset Tests
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.environ.get("RUN_ROUTER_ML_TESTS") != "1", reason="opt-in model artifact tests")
 class TestDataset:
-    def test_synthetic_examples_are_valid(self):
-        for ex in SYNTHETIC_EXAMPLES:
+    @pytest.fixture
+    def datasets(self):
+        from router import dataset
+
+        return dataset
+    def test_synthetic_examples_are_valid(self, datasets):
+        for ex in datasets.SYNTHETIC_EXAMPLES:
             assert "text" in ex
             assert "tier" in ex
             assert ex["tier"] in (0, 1, 2)
 
-    def test_synthetic_dataset_loads(self):
-        train_ds, val_ds = load_synthetic_dataset()
+    def test_synthetic_dataset_loads(self, datasets):
+        train_ds, val_ds = datasets.load_synthetic_dataset()
         assert len(train_ds) > 0
         assert len(val_ds) > 0
-        assert len(train_ds) + len(val_ds) == len(SYNTHETIC_EXAMPLES)
+        assert len(train_ds) + len(val_ds) == len(datasets.SYNTHETIC_EXAMPLES)
 
-    def test_dataset_item_has_required_keys(self):
-        train_ds, _ = load_synthetic_dataset()
+    def test_dataset_item_has_required_keys(self, datasets):
+        train_ds, _ = datasets.load_synthetic_dataset()
         item = train_ds[0]
         assert "input_ids" in item
         assert "attention_mask" in item
         assert "label" in item
 
-    def test_dataset_item_shapes(self):
-        train_ds, _ = load_synthetic_dataset()
+    def test_dataset_item_shapes(self, datasets):
+        train_ds, _ = datasets.load_synthetic_dataset()
         item = train_ds[0]
         assert item["input_ids"].shape == (256,)
         assert item["attention_mask"].shape == (256,)
@@ -105,9 +111,12 @@ class TestDataset:
 # Model Architecture Tests
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.environ.get("RUN_ROUTER_ML_TESTS") != "1", reason="opt-in model artifact tests")
 class TestRouterModel:
     @pytest.fixture
     def model(self):
+        from router.model import RouterModel
+
         return RouterModel(
             backbone="distilbert-base-uncased",
             num_tiers=3,
@@ -117,6 +126,8 @@ class TestRouterModel:
         )
 
     def test_model_output_shape(self, model):
+        import torch
+
         batch_size = 4
         seq_len = 32
         input_ids = torch.randint(0, 1000, (batch_size, seq_len))
@@ -125,6 +136,8 @@ class TestRouterModel:
         assert logits.shape == (batch_size, 3)
 
     def test_model_predict_probs_sums_to_one(self, model):
+        import torch
+
         input_ids = torch.randint(0, 1000, (1, 32))
         attention_mask = torch.ones(1, 32, dtype=torch.long)
         probs = model.predict_probs(input_ids, attention_mask)
